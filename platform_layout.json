@@ -1,31 +1,49 @@
 {
-  "pumps": [],
-  "valves": [],
+  "pumps": [
+    {
+      "name": "Pump 1",
+      "model": "Jasco PU2080",
+      "com_port": "COM8",
+      "calibration_factor": "1.0030"
+    }
+  ],
+  "valves": [
+    {
+      "name": "Valve 1",
+      "type": "Vici 2pos switching",
+      "com_port": "COM1"
+    }
+  ],
   "thermocontroller": {
     "name": "Eurotherm 3216",
-    "com_port": "COM3",
-    "target_temp": ""
+    "com_port": "COM10",
+    "target_temp": "70"
   },
-  "reactor_volume_ml": 2,
-  "fraction_delay_volume_ml": 0.556,
+  "reactor_volume_ml": 5.0,
+  "fraction_delay_volume_ml": 1.0,
+  "sample_method": "Both",
+  "valve_injection": "Single",
+  "valve_delay_volume_ml": 0.5,
+  "injection_wait_s": 175.0,
+  "sampling_reactor_volumes": [
+    1.0,
+    2.0,
+    3.0,
+    4.0
+  ],
   "sample_definitions": [
     {
-      "name": "Sample 1",
-      "volume": 0.5,
+      "name": "NMR",
+      "volume": 0.1,
       "count": 1
     },
     {
-      "name": "Sample 1",
-      "volume": 0.5,
-      "count": 1
-    },
-    {
-      "name": "Sample 1",
-      "volume": 0.5,
+      "name": "GPC",
+      "volume": 0.1,
       "count": 1
     }
   ],
-  "sample_name": "Sample 1",
-  "sample_volume": 0.5,
+  "sample_name": "NMR",
+  "sample_volume": 0.1,
   "sample_count": 1
 }

@@ -38,7 +38,7 @@ class DropletCounter:
         self.reactor_volume_ml = 0.1 # change this with your volume, in my case im not using the whole reactor for the calibration 
 
         # --- Experiment Settings ---
-        self.flowrate_list = [0.1, 0.25, 0.5] 
+        self.flowrate_list = [0.5] #0.25, 0.5] 
         self.runs_per_flowrate = 3 
         self.maximum_duration_min = 3 
         self.maximum_duration_s = self.maximum_duration_min * 60 
