@@ -42,7 +42,8 @@ def save_result(results, run_tag=None):
     """Save one finished GPC result and append it to the run's summary CSV.
 
     Writes (all in GPC_results/<run>/):
-      <sample_id>_<time>.csv  full trace: Time, RI_raw (ch1), RI_corrected (baseline subtracted), UV (ch2)
+      <sample_id>_<time>.csv  full trace: Time, RI_raw (ch1), RI_corrected (baseline subtracted),
+                              UV_raw (ch2), UV_corrected
       <sample_id>_<time>.pkl  full result dict (loadable with "Load GPC data")
       GPC_summary.csv         one row per sample with its conditions
     Mn/Mw/PD/MP are blank until a calibration curve exists.
@@ -57,13 +58,17 @@ def save_result(results, run_tag=None):
 
     # One CSV per sample (a triple injection stays in one file, as the baseline is fitted
     # through the whole trace): Time (s since measurement start), RI_raw (ch1),
-    # RI_corrected (baseline subtracted), UV (ch2).
+    # RI_corrected (baseline subtracted), UV_raw (ch2), UV_corrected.
     trace = results["rawchrom"].copy()
     if "RI_corrected" in results:
         trace.insert(trace.columns.get_loc("RI") + 1 if "RI" in trace.columns else len(trace.columns),
                      "RI_corrected", results["RI_corrected"])
+    if "UV_corrected" in results and "UV" in trace.columns:
+        trace.insert(trace.columns.get_loc("UV") + 1, "UV_corrected", results["UV_corrected"])
     if "RI" in trace.columns:
         trace = trace.rename(columns={"RI": "RI_raw"})
+    if "UV" in trace.columns:
+        trace = trace.rename(columns={"UV": "UV_raw"})
     trace_path = os.path.join(folder, base + ".csv")
     trace.to_csv(trace_path, index=False)
 

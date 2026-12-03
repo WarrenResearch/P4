@@ -11,6 +11,9 @@ from zoneinfo import ZoneInfo
 # Measurement time (s) from the first injection: single injection / triple injection.
 MEAS_TIME_S = {1: 1500, 3: 700}
 
+# Peak-free regions (seconds) used for the straight-line baseline: 1-5 min and 23-25 min.
+BASELINE_WINDOWS_S = ((60, 300), (1380, 1500))
+
 # Uncomment line 76 when valve connected
 class GPC_handler(QObject):
     GPC_complete = pyqtSignal(dict)
@@ -152,6 +155,20 @@ class GPC_handler(QObject):
         self.event.set()  # Unblocks the waiting function
     
 
+    @staticmethod
+    def _baseline_correct(time_s, signal):
+        # Fit one straight line through the baseline windows and subtract it from the whole trace.
+        # A window with no data (e.g. 23-25 min on a shorter triple-injection trace) is skipped;
+        # with fewer than 2 baseline points the signal is returned uncorrected.
+        mask = np.zeros(len(time_s), dtype=bool)
+        for start_s, end_s in BASELINE_WINDOWS_S:
+            mask |= (time_s >= start_s) & (time_s <= end_s)
+        if mask.sum() < 2:
+            print("Baseline windows contain no data: signal left uncorrected.")
+            return signal.copy()
+        coefficients = np.polyfit(time_s[mask], signal[mask], 1)
+        return signal - np.polyval(coefficients, time_s)
+
     def GPC_analysis(self,GPCresults, StartTime):
         chromlength = 800
         
@@ -196,18 +213,13 @@ class GPC_handler(QObject):
         #Add start time manipulation (see MATLAB)
         #Points on baseline (ADJUST after calibration)
 
-        fitpoints = (
-            (elution_time > 0) & (elution_time < 110) |
-            (elution_time > 279) & (elution_time < 282) |
-            (elution_time > 450) & (elution_time < 453) |
-            (elution_time > 680)
-        )
-
-        # Fit polynomial to baseline
-        baseline = np.polyfit(elution_time[fitpoints], RI_signal[fitpoints], 1)
-        # Subtract baseline
-        RI_signal -= np.polyval(baseline, elution_time)
+        # Baseline: a straight line through the peak-free regions at 1-5 min and 23-25 min
+        # (see BASELINE_WINDOWS_S), subtracted from RI and from UV.
+        RI_signal = self._baseline_correct(elution_time, RI_signal)
         Results["RI_corrected"] = RI_signal.copy()
+        if uv_signal is not None:
+            uv_signal = self._baseline_correct(elution_time, uv_signal)
+            Results["UV_corrected"] = uv_signal.copy()
 
         indices = []
         for rt in StartTime:
