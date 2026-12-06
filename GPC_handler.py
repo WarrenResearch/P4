@@ -8,6 +8,12 @@ import pickle
 import threading
 from zoneinfo import ZoneInfo
 
+# Measurement time (s) from the first injection: single injection / triple injection.
+MEAS_TIME_S = {1: 1500, 3: 700}
+
+# Peak-free regions (seconds) used for the straight-line baseline: 1-5 min and 23-25 min.
+BASELINE_WINDOWS_S = ((60, 300), (1380, 1500))
+
 # Uncomment line 76 when valve connected
 class GPC_handler(QObject):
     GPC_complete = pyqtSignal(dict)
@@ -23,14 +29,40 @@ class GPC_handler(QObject):
         self.event = threading.Event()
         self.RealTime = [datetime.now()] * 3
         self.PicoGPC = PicoGPC
-        self.GPCValve = self.main.controller.valve5
+        self.GPCValve = self._get_gpc_valve()
         self.PicoGPC.dataReady.connect(self.import_data)
 
+    def _get_gpc_valve(self):
+        """Return the configured valve used to inject GPC samples."""
+        controller = self.main.controller
+
+        # Keep compatibility with the original fixed five-valve layout, where
+        # the outlet/sample valve was always valve5.
+        gpc_valve = getattr(controller, "valve5", None)
+        if gpc_valve is not None:
+            return gpc_valve
+
+        valves = getattr(controller, "valve_widgets", [])
+        for valve in valves:
+            name = valve.nameEdit.text().strip().lower()
+            if name in {"outlet", "sample", "gpc"}:
+                return valve
+
+        if len(valves) == 1:
+            return valves[0]
+
+        raise RuntimeError(
+            "No GPC sample valve is configured. Add an Outlet valve "
+            "(or configure five valves so the outlet is valve5)."
+        )
+
     # Start a thread for GPC - either for analysis (default) or for a calibration
-    def GPC_start(self, type='default', injnum=1, sampleID=None):
+    def GPC_start(self, type='default', injnum=1, sampleID=None, inj_interval_s=175, conditions=None):
         print("GPC start")
         if type == 'default':
             self.injnum = injnum
+            self.inj_interval_s = inj_interval_s
+            self.conditions = conditions or {}
             self.sampleID = sampleID
             GPC_Thread = threading.Thread(target=self.GPC_run)
             GPC_Thread.start()
@@ -54,7 +86,7 @@ class GPC_handler(QObject):
         print("GPC triggered!")
         if self.injnum==3:
             self.iter = 0
-            self.GPCscheduler.add_job(self.GPC_inject, trigger='interval', seconds=175, id='GPC_inject')
+            self.GPCscheduler.add_job(self.GPC_inject, trigger='interval', seconds=getattr(self, 'inj_interval_s', 175), id='GPC_inject')
             self.GPCscheduler.start()
         self.GPC_inject()
         self.event.wait()
@@ -90,14 +122,12 @@ class GPC_handler(QObject):
         # threading.Timer(3, self.delayed_return).start() #3s delay
 
     def GPC_inject(self):
-        if self.injnum == 3:
-            meas_time = 700 ### this will need to be changed from 700, but this hasn't been tested with longer measurement times yet, so start with this and adjust as needed
-        else:
-            meas_time = 900
+        meas_time = MEAS_TIME_S[3] if self.injnum == 3 else MEAS_TIME_S[1]
 
         if self.iter == 0:
             self.main.GPC_runner.start_time.setText(datetime.now().strftime("%H:%M:%S"))
             self.main.GPC_runner.end_time.setText((datetime.now() + timedelta(seconds=meas_time)).strftime("%H:%M:%S"))
+            # Each GPC sample is its own measurement: RI (ch1) and UV (ch2) read every ~0.2 s for meas_time.
             self.PicoGPC.measure(meas_time)
         print("Injection number", str(self.iter+1), "time=", datetime.now().strftime("%H:%M:%S"))
         # Sample valve each time inject runs
@@ -125,6 +155,20 @@ class GPC_handler(QObject):
         self.event.set()  # Unblocks the waiting function
     
 
+    @staticmethod
+    def _baseline_correct(time_s, signal):
+        # Fit one straight line through the baseline windows and subtract it from the whole trace.
+        # A window with no data (e.g. 23-25 min on a shorter triple-injection trace) is skipped;
+        # with fewer than 2 baseline points the signal is returned uncorrected.
+        mask = np.zeros(len(time_s), dtype=bool)
+        for start_s, end_s in BASELINE_WINDOWS_S:
+            mask |= (time_s >= start_s) & (time_s <= end_s)
+        if mask.sum() < 2:
+            print("Baseline windows contain no data: signal left uncorrected.")
+            return signal.copy()
+        coefficients = np.polyfit(time_s[mask], signal[mask], 1)
+        return signal - np.polyval(coefficients, time_s)
+
     def GPC_analysis(self,GPCresults, StartTime):
         chromlength = 800
         
@@ -146,34 +190,36 @@ class GPC_handler(QObject):
                 "Averages":[],
                 "injnum": self.injnum,
                 "sampleID": self.sampleID,
+                "conditions": getattr(self, "conditions", {}),
                 }
 
-        # Load calibration polynomial
-        with open(r'C:\Users\Pcubed\miniconda3\envs\P3\Calibration.pkl', 'rb') as f:
-            poly = pickle.load(f)
+        # Load calibration polynomial. Without one (none exists yet) we still baseline-correct
+        # and keep the chromatograms; Mn/Mw/PD/MP are left as NaN.
+        try:
+            with open(r'C:\Users\Pcubed\miniconda3\envs\P3\Calibration.pkl', 'rb') as f:
+                poly = pickle.load(f)
+        except (FileNotFoundError, OSError):
+            poly = None
+            print("No GPC calibration found: saving baseline-corrected chromatograms only.")
 
-        #Convert GPC results to arrays
+        #Convert GPC results to arrays (explicit copies so the raw data is not modified by the baseline subtraction)
         if "RI" in GPCresults.columns:
-            elution_time = GPCresults["Time"].to_numpy()
-            RI_signal = GPCresults["RI"].to_numpy()
-            uv_signal = GPCresults["UV"].to_numpy() if "UV" in GPCresults.columns else None # Check if UV data exists, and if so, convert to array, otherwise set to None
+            elution_time = GPCresults["Time"].to_numpy(copy=True)
+            RI_signal = GPCresults["RI"].to_numpy(copy=True)
+            uv_signal = GPCresults["UV"].to_numpy(copy=True) if "UV" in GPCresults.columns else None # Check if UV data exists, and if so, convert to array, otherwise set to None
         else:
-            elution_time, RI_signal = GPCresults.to_numpy().T
+            elution_time, RI_signal = GPCresults.to_numpy(copy=True).T
             uv_signal = None
         #Add start time manipulation (see MATLAB)
         #Points on baseline (ADJUST after calibration)
 
-        fitpoints = (
-            (elution_time > 0) & (elution_time < 110) |
-            (elution_time > 279) & (elution_time < 282) |
-            (elution_time > 450) & (elution_time < 453) |
-            (elution_time > 680)
-        )
-
-        # Fit polynomial to baseline
-        baseline = np.polyfit(elution_time[fitpoints], RI_signal[fitpoints], 1)
-        # Subtract baseline
-        RI_signal -= np.polyval(baseline, elution_time)
+        # Baseline: a straight line through the peak-free regions at 1-5 min and 23-25 min
+        # (see BASELINE_WINDOWS_S), subtracted from RI and from UV.
+        RI_signal = self._baseline_correct(elution_time, RI_signal)
+        Results["RI_corrected"] = RI_signal.copy()
+        if uv_signal is not None:
+            uv_signal = self._baseline_correct(elution_time, uv_signal)
+            Results["UV_corrected"] = uv_signal.copy()
 
         indices = []
         for rt in StartTime:
@@ -182,6 +228,8 @@ class GPC_handler(QObject):
             time_diffs = np.abs(elution_time - rt_seconds)
             closest_index = np.argmin(time_diffs)
             indices.append(closest_index)
+
+        Results["injection_times"] = [rt.strftime("%Y-%m-%d %H:%M:%S") for rt in StartTime[:injnum]]
 
         for i in range(injnum):
             start_idx = indices[i]
@@ -194,6 +242,14 @@ class GPC_handler(QObject):
             RI_signal_ana = RI_signal[start_idx:end_idx]
             # Make elution_time_ana start at 0
             elution_time_ana = elution_time_ana - elution_time_ana[0]
+
+            if poly is None:
+                # No calibration: keep the baseline-corrected chromatogram only.
+                n_points = min(len(elution_time_ana), chromlength)
+                chrom[:n_points, 2*i] = elution_time_ana[:n_points]
+                chrom[:n_points, 2*i+1] = RI_signal_ana[:n_points]
+                Results["Mn"][i] = Results["Mw"][i] = Results["PD"][i] = Results["MP"][i] = np.nan
+                continue
 
             # Filter for data between min and max calibrant elution
             peakfilter = ((elution_time_ana > 122) & (elution_time_ana < 201))
@@ -302,4 +358,3 @@ class GPC_handler(QObject):
         Results["chrom"] = chrom
 
         return Results
-
