@@ -28,16 +28,31 @@ class PicoGPC(QObject):
         print('TC-08 picologger connected')
         return self.tc08usbConnected
 
-    def measure(self, run_time): # Opens new thread for RI_Signal measurement  
+    def is_measuring(self):
+        # True while a previous measurement's read thread or timer is still alive
+        thread = getattr(self, 'readRI_SignalThread', None)
+        timer = getattr(self, 'timer', None)
+        return bool((thread is not None and thread.is_alive()) or
+                    (timer is not None and timer.is_alive()))
+
+    def measure(self, run_time): # Opens new thread for RI_Signal measurement
+        # Refuse to start if a previous measurement is still running: starting a second one
+        # would wipe the first run's arrays and let the old timer cut the new run short.
+        if self.is_measuring():
+            print("Measurement already in progress - new measurement NOT started")
+            return False
+        if not self.tc08usbConnected:
+            return False
         self.run_time = run_time
         print(f"runtime {self.run_time / 60:.1f} min(s)")
+        # Set flags before starting the thread so it never sees a stale stop flag
+        self.stopRI_SignalThread = False
+        self.tc08usbRun = True
+        self.readRI_SignalThread = threading.Thread(target = self.read_data)
+        self.readRI_SignalThread.start()
         self.timer = threading.Timer(self.run_time, self.delayed_return)
         self.timer.start() # Start the timer
-        if self.tc08usbConnected:
-            self.tc08usbRun = True
-            self.readRI_SignalThread = threading.Thread(target = self.read_data)
-            self.readRI_SignalThread.start()
-            self.stopRI_SignalThread = False
+        return True
 
     def read_data(self):
         self.RI_SignalData = np.array([])

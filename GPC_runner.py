@@ -255,6 +255,11 @@ class GPC_runner(QtWidgets.QWidget):
             QMessageBox.warning(self, "Warning", "TC08 is not connected.")
             return False
 
+        # Don't start a new GPC while the previous measurement is still running
+        if self.PicoGPC.is_measuring():
+            QMessageBox.warning(self, "Warning", "A GPC measurement is already in progress.")
+            return False
+
         try:
             self.GPC = GPC_handler.GPC_handler(
                 self, main=self.main, PicoGPC=self.PicoGPC
