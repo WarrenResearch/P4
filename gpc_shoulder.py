@@ -50,7 +50,8 @@ The steps, for each sample:
 WHEN THE SCRIPT GIVES NO NUMBER (blank / NaN, with the reason in the `note` column)
   - the peak never flattens out before the small molecules appear (very broad peaks);
   - the trace is too short, has no UV channel, or has no clear peak;
-  - the sample was a multi-injection (calibration-style) run.
+  - an injection's slice is too short to contain its peak (e.g. old triple runs with injections
+    only ~3 min apart; the current protocol uses 10 min).
 A blank means "could not be measured". It does NOT mean "zero shoulder".
 
 Always glance at the fit pictures in shoulder_plots/ the first time you use new
@@ -77,8 +78,9 @@ Outputs (in the run folder)
     GPC_summary.csv           gains/refreshes a 'shoulder_percent' column (if the file exists)
     shoulder_plots/<name>.png fit check plot (skip with plots=False)
 
-Only single-injection traces are analysed: in a multi-injection (calibration) trace the
-injections are too close together for the analysis window to make sense, so those rows get NaN.
+Triple-injection traces (injections 10 min apart, 45 min recording) are analysed as three single
+injections (see gpc_triple.py): one run-wide baseline, each injection cut out using its own start
+time, then mean / standard deviation reported in shoulder_percent / shoulder_sd.
 """
 
 import glob
@@ -149,7 +151,8 @@ MAX_ITERATIONS = 25                  # how many times to tighten tau and refit b
 SUMMARY_NAME = "GPC_summary.csv"      # written by gpc_results_store (Mn, Mw, PD, MP, ...)
 SHOULDER_NAME = "GPC_shoulder.csv"    # written by this script
 # Columns of the per-sample result row.
-RESULT_COLUMNS = ["trace_file", "sample_id", "shoulder_area", "shoulder_percent", "fit_ok",
+RESULT_COLUMNS = ["trace_file", "sample_id", "shoulder_area", "shoulder_percent", "shoulder_sd",
+                  "shoulder_n", "injection_shoulder_percent", "fit_ok",
                   "emg_mu_min", "emg_sigma_min", "emg_tau_min", "note"]
 
 
@@ -176,12 +179,16 @@ def _empty(note):
             "note": note, "_plot": None}
 
 
-def calculate_shoulder(time_s, uv, injection_offset_s=0.0):
+def calculate_shoulder(time_s, uv, injection_offset_s=0.0, pre_corrected=False):
     """Shoulder area and percentage for one UV chromatogram.
 
     time_s: time in seconds since the measurement started.
     uv: raw UV signal at those times.
     injection_offset_s: when the sample was injected (so retention time = time - this).
+    pre_corrected: True when `uv` already has the run-wide baseline subtracted (triple
+        injections: the baseline is drawn once across the whole 45 min run, and each injection is
+        then cut out). The rough baseline of Step 2 is skipped because the slice does not contain
+        the 1-5 min / 23-25 min flat windows of its own.
     Returns a dict with the keys in RESULT_COLUMNS (plus '_plot', the data used for the fit picture).
     """
     # ---- Step 1: tidy the input -------------------------------------------------------
@@ -193,12 +200,15 @@ def calculate_shoulder(time_s, uv, injection_offset_s=0.0):
 
     # ---- Step 2: rough baseline ---------------------------------------------------------
     # Fit a straight line through the handler's two peak-free stretches and subtract it.
-    base = np.zeros(len(rt), dtype=bool)
-    for lo, hi in BASELINE_WINDOWS_S:
-        base |= (rt * 60 >= lo) & (rt * 60 <= hi)
-    if base.sum() < 2:                                  # need at least 2 points to draw a line
-        return _empty("insufficient baseline points")
-    uv_corr = uv - np.polyval(np.polyfit(rt[base], uv[base], 1), rt)
+    if pre_corrected:
+        uv_corr = uv.copy()                             # baseline already removed for the whole run
+    else:
+        base = np.zeros(len(rt), dtype=bool)
+        for lo, hi in BASELINE_WINDOWS_S:
+            base |= (rt * 60 >= lo) & (rt * 60 <= hi)
+        if base.sum() < 2:                              # need at least 2 points to draw a line
+            return _empty("insufficient baseline points")
+        uv_corr = uv - np.polyval(np.polyfit(rt[base], uv[base], 1), rt)
 
     # ---- Step 3: find the apex ----------------------------------------------------------
     search = (rt >= APEX_SEARCH_MIN[0]) & (rt <= APEX_SEARCH_MIN[1])
@@ -314,11 +324,35 @@ def calculate_shoulder(time_s, uv, injection_offset_s=0.0):
 # =========================================================================================
 # LOADING AND SAVING
 # =========================================================================================
+def _offsets_from_summary(folder, trace_name):
+    """Injection offsets (s after the first injection) for a trace CSV, from GPC_summary.csv.
+
+    The summary holds 'injections' and 'injection_start' ("t1; t2; t3") for each trace_file.
+    Falls back to a single injection if the summary or the row is missing.
+    """
+    path = os.path.join(folder, SUMMARY_NAME)
+    if not os.path.isfile(path):
+        return [0.0]
+    summary = pd.read_csv(path)
+    if "trace_file" not in summary.columns:
+        return [0.0]
+    row = summary[summary["trace_file"] == trace_name]
+    if row.empty:
+        return [0.0]
+    row = row.iloc[-1]
+    injnum = int(row["injections"]) if pd.notna(row.get("injections")) else 1
+    starts = [pd.Timestamp(t) for t in str(row.get("injection_start", "")).split(";") if t.strip()]
+    if injnum <= 1 or len(starts) < injnum:
+        return [0.0]
+    return [float((t - starts[0]).total_seconds()) for t in starts[:injnum]]
+
+
 def load_trace(path):
     """Read one saved GPC result.
 
     Accepts the trace CSV from gpc_results_store, or the older .pkl result file.
-    Returns (time_s, uv, injection_offset_s, number_of_injections, sample_id).
+    Returns (time_s, uv, injection_offsets_s, sample_id). injection_offsets_s lists when each
+    injection happened, in seconds after the first (one entry = single injection).
     """
     stem = os.path.splitext(os.path.basename(path))[0]
     if path.lower().endswith(".pkl"):
@@ -329,17 +363,18 @@ def load_trace(path):
         raw = result["rawchrom"]
         if "UV" not in raw.columns:
             raise ValueError("no UV channel in this result")
-        start = result["StartTime"]
-        offset = (start[0] - start[0]).total_seconds()  # = 0: first injection defines time zero for the sample
-        return (raw["Time"].to_numpy(), raw["UV"].to_numpy(), offset,
-                int(result.get("injnum", 1)), result.get("sampleID") or stem)
+        injnum = int(result.get("injnum", 1))
+        start = result["StartTime"][:injnum]
+        offsets = [float((t - start[0]).total_seconds()) for t in start]
+        return (raw["Time"].to_numpy(), raw["UV"].to_numpy(), offsets, result.get("sampleID") or stem)
     # Newer runs: a CSV with Time (s), RI_raw, RI_corrected, UV_raw, UV_corrected.
     trace = pd.read_csv(path)
     uv_col = "UV_raw" if "UV_raw" in trace.columns else "UV" if "UV" in trace.columns else None
     if uv_col is None:
         raise ValueError("no UV channel in this trace")
-    # CSVs are only written for the whole sample, and only single injections are analysed.
-    return trace["Time"].to_numpy(), trace[uv_col].to_numpy(), 0.0, 1, stem
+    # The CSV does not record how many injections it holds: the run's summary does.
+    offsets = _offsets_from_summary(os.path.dirname(path), os.path.basename(path))
+    return trace["Time"].to_numpy(), trace[uv_col].to_numpy(), offsets, stem
 
 
 def _plot(plot_data, title, out_png):
@@ -361,26 +396,47 @@ def _plot(plot_data, title, out_png):
 
 
 def process_trace_file(path, plot_dir=None):
-    """Analyse one trace file and return its result row (a dict with the RESULT_COLUMNS)."""
+    """Analyse one trace file and return its result row (a dict with the RESULT_COLUMNS).
+
+    A triple-injection trace is analysed as three single injections (see gpc_triple); the row
+    then holds the mean shoulder, with the spread in shoulder_sd and the count in shoulder_n.
+    The three individual values are written to <trace>_injections.csv beside the plots.
+    """
+    import gpc_triple
     name = os.path.basename(path)
     try:
-        time_s, uv, offset, injnum, sample_id = load_trace(path)
+        time_s, uv, offsets, sample_id = load_trace(path)
     except Exception as error:
         # An unreadable file gives a blank row with the reason rather than crashing the batch.
         return {"trace_file": name, "sample_id": "", **{k: v for k, v in _empty(f"load failed: {error}").items() if k != "_plot"}}
-    if injnum > 1:
-        # Multi-injection runs (e.g. calibration standards) are too closely spaced to analyse.
-        res = _empty("multi-injection trace skipped")
-    else:
-        res = calculate_shoulder(time_s, uv, offset)
-    # Save the check picture (only when a fit exists).
-    if plot_dir and res["_plot"] is not None:
-        os.makedirs(plot_dir, exist_ok=True)
-        _plot(res["_plot"], f"{sample_id}: shoulder {res['shoulder_percent']:.2f}%",
-              os.path.join(plot_dir, os.path.splitext(name)[0] + ".png"))
-    row = {"trace_file": name, "sample_id": sample_id}
-    row.update({k: res[k] for k in RESULT_COLUMNS if k in res})
-    return row
+    results = gpc_triple.shoulder_per_injection(time_s, uv, offsets)
+    stem = os.path.splitext(name)[0]
+    multi = len(results) > 1
+    # Save the check pictures (only when a fit exists).
+    if plot_dir:
+        for i, res in enumerate(results, start=1):
+            if res["_plot"] is None:
+                continue
+            os.makedirs(plot_dir, exist_ok=True)
+            tag = f" injection {i}" if multi else ""
+            _plot(res["_plot"], f"{sample_id}{tag}: shoulder {res['shoulder_percent']:.2f}%",
+                  os.path.join(plot_dir, stem + (f"_inj{i}" if multi else "") + ".png"))
+    if not multi:
+        row = {"trace_file": name, "sample_id": sample_id, "shoulder_sd": np.nan, "shoulder_n": int(np.isfinite(results[0]["shoulder_percent"]))}
+        row.update({k: results[0][k] for k in RESULT_COLUMNS if k in results[0]})
+        return row
+    # Triple: mean +/- SD over the injections that could be measured.
+    stats = gpc_triple.summarise([r["shoulder_percent"] for r in results])
+    notes = [f"inj{i}: {r['note']}" for i, r in enumerate(results, start=1) if r["note"]]
+    return {
+        "trace_file": name, "sample_id": sample_id,
+        "shoulder_area": float(np.nanmean([r["shoulder_area"] for r in results])) if stats["n"] else np.nan,
+        "shoulder_percent": stats["mean"], "shoulder_sd": stats["sd"], "shoulder_n": stats["n"],
+        "fit_ok": all(r["fit_ok"] for r in results),
+        "emg_mu_min": np.nan, "emg_sigma_min": np.nan, "emg_tau_min": np.nan,
+        "note": "; ".join(notes),
+        "injection_shoulder_percent": "; ".join(f"{r['shoulder_percent']:.3f}" for r in results),
+    }
 
 
 def process_run_folder(folder, plots=True, update_summary=True):
@@ -391,7 +447,8 @@ def process_run_folder(folder, plots=True, update_summary=True):
     """
     # Trace CSVs (ignoring the two summary files that live in the same folder)...
     traces = sorted(p for p in glob.glob(os.path.join(folder, "*.csv"))
-                    if os.path.basename(p) not in (SUMMARY_NAME, SHOULDER_NAME))
+                    if os.path.basename(p) not in (SUMMARY_NAME, SHOULDER_NAME)
+                    and not p.endswith("_injections.csv"))      # per-injection tables, not traces
     have_csv = {os.path.splitext(os.path.basename(p))[0] for p in traces}
     # ...plus older runs that only saved the pkl (used where there is no CSV for that sample).
     traces += sorted(p for p in glob.glob(os.path.join(folder, "*.pkl"))
@@ -407,9 +464,22 @@ def process_run_folder(folder, plots=True, update_summary=True):
         summary = pd.read_csv(summary_path)
         if "trace_file" in summary.columns:
             # Drop any old shoulder column first so re-running just refreshes it.
-            summary = summary.drop(columns=["shoulder_percent"], errors="ignore")
-            summary = summary.merge(results[["trace_file", "shoulder_percent"]], on="trace_file", how="left")
+            cols = ["shoulder_percent", "shoulder_sd", "shoulder_n"]
+            summary = summary.drop(columns=cols, errors="ignore")
+            summary = summary.merge(results[["trace_file"] + cols], on="trace_file", how="left")
             summary.to_csv(summary_path, index=False)
+
+    # Keep the key output table (written by gpc_results_store) in step too.
+    table_path = os.path.join(folder, "GPC_results_table.csv")
+    if update_summary and os.path.isfile(table_path) and len(results):
+        table = pd.read_csv(table_path)
+        if "trace_file" in table.columns:
+            new = results.set_index("trace_file")
+            for col, src in (("shoulder_area", "shoulder_area"), ("shoulder_percent", "shoulder_percent"),
+                             ("shoulder_percent_sd", "shoulder_sd")):
+                if col in table.columns:
+                    table[col] = table["trace_file"].map(new[src]).where(table["trace_file"].isin(new.index), table[col])
+            table.to_csv(table_path, index=False)
     return results
 
 

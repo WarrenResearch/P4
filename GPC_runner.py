@@ -228,8 +228,8 @@ class GPC_runner(QtWidgets.QWidget):
         else:
             x, ri = data
             uv = None
-        # Show the last 1600 seconds of data (covers a full 1500 s single-injection run), with slicing
-        max_points = 1600 * 5 # 5 points per second
+        # Show the last 2800 seconds of data (covers a full 2700 s triple-injection run), with slicing
+        max_points = 2800 * 5 # 5 points per second
         if len(x) > max_points:
             x = x[-max_points:]
             ri = ri[-max_points:]
@@ -249,7 +249,7 @@ class GPC_runner(QtWidgets.QWidget):
         elif self.triple_inj.isChecked():
             self.start_injection(3, self.sampleID_input.text())
 
-    def start_injection(self, injnum, sampleID, inj_interval_s=175, conditions=None):
+    def start_injection(self, injnum, sampleID, inj_interval_s=GPC_handler.INJ_INTERVAL_S, conditions=None):
         # Shared by the Inject button and the platform sampling sequence.
         if self.TC08connected == False:
             QMessageBox.warning(self, "Warning", "TC08 is not connected.")

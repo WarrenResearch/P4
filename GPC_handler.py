@@ -6,13 +6,18 @@ import pandas as pd
 import numpy as np
 import pickle
 import threading
+import warnings
 from zoneinfo import ZoneInfo
+import gpc_triple
 
-# Measurement time (s) from the first injection: single injection / triple injection.
-MEAS_TIME_S = {1: 1500, 3: 700}
+# Protocol (see gpc_triple.py): single = one injection, 25 min recording.
+# Triple = injections 10 min apart, so 2 x 10 + 25 = 45 min recording.
+INJ_INTERVAL_S = gpc_triple.TRIPLE_INTERVAL_S      # default gap between triple injections (600 s)
 
-# Peak-free regions (seconds) used for the straight-line baseline: 1-5 min and 23-25 min.
-BASELINE_WINDOWS_S = ((60, 300), (1380, 1500))
+# Peak-free regions (seconds) used for the straight-line baseline: 1-5 min after the first
+# injection and 23-25 min after the LAST injection. For a single injection these are the fixed
+# windows below; for a triple injection the second one moves out with the last injection.
+BASELINE_WINDOWS_S = gpc_triple.baseline_windows_s([0.0])
 
 # Uncomment line 76 when valve connected
 class GPC_handler(QObject):
@@ -57,7 +62,7 @@ class GPC_handler(QObject):
         )
 
     # Start a thread for GPC - either for analysis (default) or for a calibration
-    def GPC_start(self, type='default', injnum=1, sampleID=None, inj_interval_s=175, conditions=None):
+    def GPC_start(self, type='default', injnum=1, sampleID=None, inj_interval_s=INJ_INTERVAL_S, conditions=None):
         print("GPC start")
         if type == 'default':
             self.injnum = injnum
@@ -86,7 +91,7 @@ class GPC_handler(QObject):
         print("GPC triggered!")
         if self.injnum==3:
             self.iter = 0
-            self.GPCscheduler.add_job(self.GPC_inject, trigger='interval', seconds=getattr(self, 'inj_interval_s', 175), id='GPC_inject')
+            self.GPCscheduler.add_job(self.GPC_inject, trigger='interval', seconds=getattr(self, 'inj_interval_s', INJ_INTERVAL_S), id='GPC_inject')
             self.GPCscheduler.start()
         self.GPC_inject()
         self.event.wait()
@@ -95,7 +100,7 @@ class GPC_handler(QObject):
         if hasattr(self, 'GPCdata'): 
             GPCdata = self.GPCdata
         
-            StartTime = [rt if isinstance(rt, datetime) else datetime.now() for rt in self.RealTime]
+            StartTime = [rt if isinstance(rt, datetime) else datetime.now() for rt in self.RealTime][:self.injnum]
             print('RealTime', self.RealTime)
             self.GPCResults = self.GPC_analysis(GPCdata, StartTime)
             print("GPC completed! Results =")
@@ -122,7 +127,7 @@ class GPC_handler(QObject):
         # threading.Timer(3, self.delayed_return).start() #3s delay
 
     def GPC_inject(self):
-        meas_time = MEAS_TIME_S[3] if self.injnum == 3 else MEAS_TIME_S[1]
+        meas_time = gpc_triple.measurement_time_s(self.injnum, getattr(self, 'inj_interval_s', INJ_INTERVAL_S))
 
         if self.iter == 0:
             self.main.GPC_runner.start_time.setText(datetime.now().strftime("%H:%M:%S"))
@@ -156,18 +161,10 @@ class GPC_handler(QObject):
     
 
     @staticmethod
-    def _baseline_correct(time_s, signal):
-        # Fit one straight line through the baseline windows and subtract it from the whole trace.
-        # A window with no data (e.g. 23-25 min on a shorter triple-injection trace) is skipped;
-        # with fewer than 2 baseline points the signal is returned uncorrected.
-        mask = np.zeros(len(time_s), dtype=bool)
-        for start_s, end_s in BASELINE_WINDOWS_S:
-            mask |= (time_s >= start_s) & (time_s <= end_s)
-        if mask.sum() < 2:
-            print("Baseline windows contain no data: signal left uncorrected.")
-            return signal.copy()
-        coefficients = np.polyfit(time_s[mask], signal[mask], 1)
-        return signal - np.polyval(coefficients, time_s)
+    def _baseline_correct(time_s, signal, windows=BASELINE_WINDOWS_S):
+        # One straight line through the flat windows, subtracted from the whole trace (RI or UV).
+        # For a triple injection the windows span the whole 45 min run (see gpc_triple).
+        return gpc_triple.baseline_correct(time_s, signal, windows)
 
     def GPC_analysis(self,GPCresults, StartTime):
         chromlength = 800
@@ -215,10 +212,15 @@ class GPC_handler(QObject):
 
         # Baseline: a straight line through the peak-free regions at 1-5 min and 23-25 min
         # (see BASELINE_WINDOWS_S), subtracted from RI and from UV.
-        RI_signal = self._baseline_correct(elution_time, RI_signal)
+        # Injection offsets (s after the first injection) fix where each chromatogram starts, and
+        # place the late baseline window after the LAST injection (43-45 min for a triple run).
+        offsets_s = gpc_triple.injection_offsets_s(StartTime[:injnum])
+        windows = gpc_triple.baseline_windows_s(offsets_s)
+        uv_raw_signal = uv_signal.copy() if uv_signal is not None else None
+        RI_signal = self._baseline_correct(elution_time, RI_signal, windows)
         Results["RI_corrected"] = RI_signal.copy()
         if uv_signal is not None:
-            uv_signal = self._baseline_correct(elution_time, uv_signal)
+            uv_signal = self._baseline_correct(elution_time, uv_signal, windows)
             Results["UV_corrected"] = uv_signal.copy()
 
         indices = []
@@ -234,9 +236,7 @@ class GPC_handler(QObject):
         for i in range(injnum):
             start_idx = indices[i]
             end_idx = start_idx + chromlength
-            
-            
-            
+
             # Define region of interest (i.e. chromatogram) for analysis in each loop & filter
             elution_time_ana = elution_time[start_idx:end_idx]
             RI_signal_ana = RI_signal[start_idx:end_idx]
@@ -304,7 +304,42 @@ class GPC_handler(QObject):
         else:
             Results["rawchrom"] = pd.DataFrame(GPCresults, columns=["Time", "Signal"])
         Results["polpeak"] = polpeak
-        Results["Averages"] = pd.DataFrame([[np.mean(Results["Mn"]), np.mean(Results["Mw"]), np.mean(Results["PD"]), np.mean(Results["MP"])]], columns=["Mn", "Mw", "PD", "MP"])
+
+        # Shoulder (UV) for each injection, processed as if each were a single injection.
+        Results["shoulder_percent"] = np.full(injnum, np.nan)
+        Results["shoulder_area"] = np.full(injnum, np.nan)
+        shoulder_fit_ok = [False] * injnum
+        shoulder_note = [""] * injnum
+        if uv_raw_signal is not None:
+            try:
+                shoulders = gpc_triple.shoulder_per_injection(elution_time, uv_raw_signal, offsets_s)
+                Results["shoulder_percent"] = np.array([r["shoulder_percent"] for r in shoulders], dtype=float)
+                Results["shoulder_area"] = np.array([r["shoulder_area"] for r in shoulders], dtype=float)
+                shoulder_fit_ok = [r["fit_ok"] for r in shoulders]
+                shoulder_note = [r["note"] for r in shoulders]
+            except Exception as error:
+                print(f"Shoulder analysis failed: {error}")
+                shoulder_note = [f"shoulder failed: {error}"] * injnum
+        else:
+            shoulder_note = ["no UV channel"] * injnum
+
+        # Every injection's own numbers, then the collection (mean / SD / SEM / n).
+        Results["per_injection"] = pd.DataFrame({
+            "injection": np.arange(1, injnum + 1),
+            "start_time": Results["injection_times"],
+            "offset_s": offsets_s,
+            "Mn": Results["Mn"], "Mw": Results["Mw"], "PD": Results["PD"], "MP": Results["MP"],
+            "shoulder_percent": Results["shoulder_percent"], "shoulder_area": Results["shoulder_area"],
+            "shoulder_fit_ok": shoulder_fit_ok, "shoulder_note": shoulder_note,
+        })
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)   # all-NaN columns (no calibration yet)
+            Results["Triplicate"] = gpc_triple.collection_table(Results["per_injection"])
+        stats = Results["Triplicate"]
+        # "Averages" keeps its original layout (Mn, Mw, PD, MP first) with the new columns after.
+        columns = {m: stats.loc[m, "mean"] for m in gpc_triple.METRICS}
+        columns.update({f"{m}_sd": stats.loc[m, "sd"] for m in gpc_triple.METRICS})
+        Results["Averages"] = pd.DataFrame([columns])
 
         return Results
 

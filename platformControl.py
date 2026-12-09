@@ -25,7 +25,7 @@ class PlatformControl(QtWidgets.QWidget):
         self.sample_method = "Fraction collector"
         self.valve_injection = "Single"       # "Single" or "Triple" (switching valve only)
         self.valve_delay_volume_ml = 1.0      # reactor outlet -> switching valve
-        self.injection_wait_s = 175.0         # gap between triple injections (GPC standard)
+        self.injection_wait_s = 600.0         # gap between triple injections: 10 min (GPC standard; 3 injections = 45 min run)
 
         self.main = main
         # start_time_str can be sourced from Platform Monitor when available
@@ -200,7 +200,7 @@ class PlatformControl(QtWidgets.QWidget):
         self.valveDelayVolumeText = QtWidgets.QLineEdit("1.0")
 
         self.injectionWaitLabel = QtWidgets.QLabel("Triple injection wait (s)")
-        self.injectionWaitText = QtWidgets.QLineEdit("175")
+        self.injectionWaitText = QtWidgets.QLineEdit("600")
         self.injectionWaitText.setToolTip("Time between triple injections. Keep long enough that GPC samples do not overlap.")
 
         # Reactor volumes (after the wash step) at which the sample plan is run, e.g. "3, 3.5, 4".

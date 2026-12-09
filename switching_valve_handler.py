@@ -37,6 +37,16 @@ class SwitchingValveHandler:
         except Exception:
             pass
         try:
+            # Requested flow rate of every pump (mL/min), keyed by the pump's name on the platform.
+            flows = {}
+            for index, pump_widget in enumerate(controller.pump_widgets, start=1):
+                if hasattr(pump_widget, "get_target_flowrate"):
+                    name = pump_widget.nameEdit.text().strip() or f"Pump {index}"
+                    flows[name] = round(float(pump_widget.get_target_flowrate()), 5)
+            conditions["pump_flows_ml_min"] = flows
+        except Exception:
+            pass
+        try:
             flow = float(controller._get_total_current_flowrate_ml_min())
             conditions["total_flow_ml_min"] = round(flow, 4)
             if flow > 0:
